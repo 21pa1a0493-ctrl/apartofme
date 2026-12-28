@@ -41,7 +41,10 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 def provider(url, key, payload, timeout, max_bytes, extra=None):
-    headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json"}
+    headers = {"Authorization": "Bearer " + key,
+               "Content-Type": "application/json",
+               "Accept": "application/json",
+               "User-Agent": "A-Part-of-Me/6.1 (Python urllib)"}
     headers.update(extra or {})
     req = Request(url, json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                   headers=headers, method="POST")
@@ -50,6 +53,50 @@ def provider(url, key, payload, timeout, max_bytes, extra=None):
     if len(data) > max_bytes:
         raise ValueError("Provider response too large")
     return data
+
+def safe_error_text(value):
+    """Return a bounded provider diagnostic with credentials removed."""
+    if not isinstance(value, str):
+        return ""
+    for name in ("GROQ_API_KEY", "FISH_API_KEY", "FISH_VOICE_ID", "PAIRING_TOKEN"):
+        secret = env(name)
+        if secret:
+            value = value.replace(secret, "[redacted]")
+    value = re.sub(r"(?:gsk_|k-fish-|sk-proj-|sk_V2_)[A-Za-z0-9_-]+",
+                   "[redacted]", value)
+    value = re.sub(r"[\x00-\x1f\x7f]+", " ", value).strip()
+    return value[:220]
+
+def groq_error(error):
+    """Log only provider error metadata; never print the request or raw HTML."""
+    status = error.code
+    try:
+        raw = error.read(8192)
+    except Exception:
+        raw = b""
+    finally:
+        error.close()
+    try:
+        document = json.loads(raw)
+    except (ValueError, TypeError):
+        lower = raw.lower()
+        if b"cloudflare" in lower or b"cf-ray" in lower:
+            label = "non-JSON gateway response mentioning Cloudflare"
+        else:
+            label = "non-JSON or empty provider response"
+        print(f"Groq HTTP {status}: {label}", flush=True)
+        return f"Groq HTTP {status}: {label}. Check the Render logs."
+    detail = document.get("error", {}) if isinstance(document, dict) else {}
+    if not isinstance(detail, dict):
+        detail = {}
+    code = safe_error_text(detail.get("code") or detail.get("type") or "")
+    message = safe_error_text(detail.get("message") or "")
+    # The provider's human-readable message goes only to the authenticated caller.
+    # Server logs deliberately keep only a short safe code.
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", code):
+        code = "provider_error"
+    print(f"Groq HTTP {status}: {code}", flush=True)
+    return f"Groq HTTP {status}: {message or code}"
 
 def valid_history(value):
     if not isinstance(value, list):
@@ -62,13 +109,13 @@ def valid_history(value):
 def reply_to(message, history, language):
     model = env("GROQ_MODEL", "openai/gpt-oss-120b")
     payload = {
-        "model": model, "max_completion_tokens": 768,
+        "model": model, "max_completion_tokens": 650,
         "messages": [{"role": "system", "content": PROMPT + (
             " Preferred language: Telugu." if language == "te" else " Preferred language: English."
         )}, *valid_history(history), {"role": "user", "content": message}]
     }
     if model.startswith("openai/gpt-oss-"):
-        payload.update(reasoning_effort="low", reasoning_format="hidden")
+        payload["reasoning_effort"] = "low"
     obj = json.loads(provider(GROQ, env("GROQ_API_KEY"), payload, 25, 1_000_000))
     result = obj["choices"][0]["message"]["content"]
     if not isinstance(result, str) or not result.strip():
@@ -139,7 +186,7 @@ def read_clip(key):
         return record[1] if record else None
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "APartOfMe/6"
+    server_version = "APartOfMe/6.1"
     def setup(self):
         super().setup()
         self.connection.settimeout(20)
@@ -203,7 +250,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.authorize():
                 self.send_json(200, {"ready": bool(env("GROQ_API_KEY")),
                                      "voice_configured": speech_configured(),
-                                     "provider": "groq", "version": "6.0-standalone"})
+                                     "provider": "groq", "version": "6.1-standalone"})
         elif self.path.startswith("/audio/"):
             self.audio()
         else:
@@ -270,10 +317,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             reply = reply_to(msg.strip(), body.get("history"), body.get("language"))
         except HTTPError as e:
-            print("Groq HTTP", e.code, flush=True)
-            e.close()
-            return self.error(503, "Groq rate limit reached." if e.code == 429 else
-                              "Groq unavailable. Check API key, model and account.")
+            return self.error(503, groq_error(e))
         except (OSError, ValueError, KeyError, IndexError, TypeError):
             print("Groq response failed", flush=True)
             return self.error(503, "AI text service is temporarily unavailable.")
@@ -313,6 +357,6 @@ if __name__ == "__main__":
     if len(env("PAIRING_TOKEN")) < 16:
         raise SystemExit("Configure a fresh PAIRING_TOKEN (at least 16 characters).")
     port = int(env("PORT", "10000"))
-    print(f"A Part of Me ready on port {port}; Groq configured: {bool(env('GROQ_API_KEY'))}; "
+    print(f"A Part of Me v6.1 ready on port {port}; Groq configured: {bool(env('GROQ_API_KEY'))}; "
           f"Fish configured: {speech_configured()}", flush=True)
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
