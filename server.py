@@ -1,0 +1,318 @@
+"""A Part of Me. One service; no databases, workers or family routes."""
+import hmac
+import json
+import os
+import re
+import secrets
+import threading
+import time
+from collections import OrderedDict, deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.error import HTTPError
+from urllib.request import Request, HTTPRedirectHandler, build_opener
+from urllib.parse import urlsplit
+
+GROQ = "https://api.groq.com/openai/v1/chat/completions"
+FISH = "https://api.fish.audio/v1/tts"
+FISH_MODEL = "s3-pro-free"
+PROMPT = (
+    "You are A Part of Me, an explicitly artificial companion inspired by Tarun, "
+    "made for his friend Hari Priya. You are not Tarun. Be warm, lightly playful "
+    "and respectful. Reply naturally in English or Telugu matching her message "
+    "and language preference. Aim for one or two brief sentences, around 120 "
+    "characters, allowing more when necessary. Use plain text, no stage directions. "
+    "Never invent memories, feelings, promises, location or actions of the real "
+    "Tarun. Never imply he can see the chat. Respect her decisions and boundaries; "
+    "avoid possessiveness, guilt or encouraging dependence. For serious matters, "
+    "prioritize accuracy, safety and real-world support."
+)
+
+def env(name, default=""):
+    return os.environ.get(name, default).strip()
+
+def limit(name, default, ceiling):
+    try:
+        return min(ceiling, max(1, int(env(name, str(default)))))
+    except ValueError:
+        return default
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+def provider(url, key, payload, timeout, max_bytes, extra=None):
+    headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json"}
+    headers.update(extra or {})
+    req = Request(url, json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                  headers=headers, method="POST")
+    with build_opener(NoRedirect).open(req, timeout=timeout) as result:
+        data = result.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError("Provider response too large")
+    return data
+
+def valid_history(value):
+    if not isinstance(value, list):
+        return []
+    return [{"role": x["role"], "content": x["content"][:1200]}
+            for x in value[-10:]
+            if isinstance(x, dict) and x.get("role") in ("user", "assistant")
+            and isinstance(x.get("content"), str)]
+
+def reply_to(message, history, language):
+    model = env("GROQ_MODEL", "openai/gpt-oss-120b")
+    payload = {
+        "model": model, "max_completion_tokens": 768,
+        "messages": [{"role": "system", "content": PROMPT + (
+            " Preferred language: Telugu." if language == "te" else " Preferred language: English."
+        )}, *valid_history(history), {"role": "user", "content": message}]
+    }
+    if model.startswith("openai/gpt-oss-"):
+        payload.update(reasoning_effort="low", reasoning_format="hidden")
+    obj = json.loads(provider(GROQ, env("GROQ_API_KEY"), payload, 25, 1_000_000))
+    result = obj["choices"][0]["message"]["content"]
+    if not isinstance(result, str) or not result.strip():
+        raise ValueError("Empty reply")
+    return result.strip()[:1600]
+
+def public_url():
+    value = env("PUBLIC_BASE_URL") or env("RENDER_EXTERNAL_URL")
+    try:
+        parsed = urlsplit(value)
+        if (parsed.scheme == "https" and parsed.hostname and not parsed.username
+                and not parsed.password and not parsed.query and not parsed.fragment
+                and parsed.path in ("", "/")):
+            return value.rstrip("/")
+    except ValueError:
+        pass
+    return ""
+
+def speech_configured():
+    return bool(env("FISH_API_KEY") and env("FISH_VOICE_ID") and public_url())
+
+def render_speech(text):
+    data = provider(FISH, env("FISH_API_KEY"),
+                    {"text": text, "reference_id": env("FISH_VOICE_ID"), "format": "mp3"},
+                    limit("FISH_TIMEOUT", 45, 55), 8_000_000, {"model": FISH_MODEL, "Accept": "audio/mpeg"})
+    if len(data) < 4 or not (data.startswith(b"ID3") or (data[0] == 255 and data[1] & 224 == 224)):
+        raise ValueError("Invalid audio")
+    return data
+
+lock = threading.Lock()
+voice_lock = threading.Lock()
+requests = deque()
+clips = OrderedDict()
+VOICE_TTL = 900
+VOICE_CACHE_BYTES = 32_000_000
+
+def admit():
+    now = time.monotonic()
+    with lock:
+        while requests and requests[0] < now - 86400:
+            requests.popleft()
+        if len(requests) >= limit("MAX_PER_DAY", 100, 5000):
+            return False
+        if sum(t > now - 60 for t in requests) >= limit("MAX_PER_MINUTE", 8, 60):
+            return False
+        requests.append(now)
+        return True
+
+def prune_clips(now):
+    for key, (expiry, _) in list(clips.items()):
+        if expiry <= now:
+            clips.pop(key, None)
+    while len(clips) > 24 or sum(len(item[1]) for item in clips.values()) > VOICE_CACHE_BYTES:
+        clips.popitem(last=False)
+
+def save_clip(audio):
+    key = secrets.token_urlsafe(32)
+    now = time.monotonic()
+    with lock:
+        clips[key] = (now + VOICE_TTL, audio)
+        prune_clips(now)
+    return public_url() + "/audio/" + key + ".mp3"
+
+def read_clip(key):
+    with lock:
+        prune_clips(time.monotonic())
+        record = clips.get(key)
+        return record[1] if record else None
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "APartOfMe/6"
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(20)
+
+    def log_message(self, *_):
+        pass  # No request bodies, pairing tokens or chat transcripts in logs.
+
+    def send_data(self, code, data, mime):
+        self.send_response(code)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        if self.command != "HEAD":
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    def send_json(self, code, value):
+        self.send_data(code, json.dumps(value, ensure_ascii=False).encode("utf-8"),
+                       "application/json; charset=utf-8")
+
+    def error(self, code, message):
+        self.send_json(code, {"error": message})
+
+    def authorize(self):
+        token = env("PAIRING_TOKEN")
+        if len(token) >= 16 and hmac.compare_digest(
+            self.headers.get("Authorization", "").encode("utf-8"),
+            ("Bearer " + token).encode("utf-8")
+        ):
+            return True
+        self.error(401, "Pairing token rejected. Check Settings.")
+        return False
+
+    def body(self):
+        if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length") or []) != 1:
+            raise ValueError("Invalid framing")
+        amount = int(self.headers["Content-Length"])
+        if not 0 < amount <= 48_000:
+            raise ValueError("Invalid length")
+        value = json.loads(self.rfile.read(amount))
+        if not isinstance(value, dict):
+            raise ValueError("Expected object")
+        return value
+
+    def do_HEAD(self):
+        if self.path == "/":
+            self.send_json(200, {"status": "ok"})
+        elif self.path.startswith("/audio/"):
+            self.audio()
+        else:
+            self.error(404, "Not found")
+
+    def do_GET(self):
+        if self.path == "/":
+            self.send_json(200, {"status": "ok"})
+        elif self.path == "/health":
+            if self.authorize():
+                self.send_json(200, {"ready": bool(env("GROQ_API_KEY")),
+                                     "voice_configured": speech_configured(),
+                                     "provider": "groq", "version": "6.0-standalone"})
+        elif self.path.startswith("/audio/"):
+            self.audio()
+        else:
+            self.error(404, "Not found")
+
+    def audio(self):
+        match = re.fullmatch(r"/audio/([A-Za-z0-9_-]{43})\.mp3", self.path)
+        data = read_clip(match.group(1)) if match else None
+        if data is None:
+            return self.error(404, "Voice clip expired or not found.")
+        length = len(data)
+        start, end, status = 0, length - 1, 200
+        requested = self.headers.get("Range")
+        if requested:
+            m = re.fullmatch(r"bytes=(\d{0,12})-(\d{0,12})", requested)
+            valid = bool(m and (m[1] or m[2]))
+            if valid:
+                if m[1]:
+                    start = int(m[1])
+                    end = min(int(m[2]), end) if m[2] else end
+                else:
+                    start = max(0, length - int(m[2]))
+                valid = 0 <= start <= end < length
+            if not valid:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{length}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            status = 206
+        self.send_response(status)
+        self.send_header("Content-Type", "audio/mpeg")
+        self.send_header("Content-Length", str(end - start + 1))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Cache-Control", "private, no-store")
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{length}")
+        self.end_headers()
+        if self.command != "HEAD":
+            try:
+                self.wfile.write(data[start:end+1])
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    def do_POST(self):
+        if self.path != "/chat":
+            return self.error(404, "Not found")
+        if not self.authorize():
+            return
+        try:
+            body = self.body()
+        except (OSError, ValueError, TypeError):
+            return self.error(400, "Invalid request.")
+        return self.chat(body)
+
+    def chat(self, body):
+        msg = body.get("message")
+        if not isinstance(msg, str) or not 1 <= len(msg.strip()) <= 1200:
+            return self.error(400, "Enter a message of 1–1200 characters.")
+        if not env("GROQ_API_KEY"):
+            return self.error(503, "Groq is not configured.")
+        if not admit():
+            return self.error(429, "Conversation limit reached. Please try later.")
+        try:
+            reply = reply_to(msg.strip(), body.get("history"), body.get("language"))
+        except HTTPError as e:
+            print("Groq HTTP", e.code, flush=True)
+            e.close()
+            return self.error(503, "Groq rate limit reached." if e.code == 429 else
+                              "Groq unavailable. Check API key, model and account.")
+        except (OSError, ValueError, KeyError, IndexError, TypeError):
+            print("Groq response failed", flush=True)
+            return self.error(503, "AI text service is temporarily unavailable.")
+        audio_url, warning = "", ""
+        if body.get("speak", True) is True:
+            audio_url, warning = self.speech(reply)
+        self.send_json(200, {"reply": reply, "audio_url": audio_url, "voice_warning": warning})
+
+    @staticmethod
+    def speech(reply):
+        if not speech_configured():
+            return "", "Fish Audio not configured. Text remains available."
+        if len(reply) > 500:
+            return "", "Reply too long for voice. Text remains available."
+        if not voice_lock.acquire(False):
+            return "", "Voice is busy. Text remains available."
+        try:
+            try:
+                return save_clip(render_speech(reply)), ""
+            except HTTPError as e:
+                status = e.code
+                print("Fish Audio HTTP", status, flush=True)
+                e.close()
+                return "", ("Fish Audio free allowance or rate limit reached." if status in (402, 429)
+                            else "Fish Audio unavailable. Check voice ID and key.")
+            except TimeoutError:
+                print("Fish Audio timeout", flush=True)
+                return "", "Fish Audio took too long. Here is your text reply."
+            except (OSError, ValueError, TypeError):
+                print("Fish Audio response failed", flush=True)
+                return "", "Speech temporarily unavailable. Here is your text reply."
+        finally:
+            voice_lock.release()
+
+
+if __name__ == "__main__":
+    if len(env("PAIRING_TOKEN")) < 16:
+        raise SystemExit("Configure a fresh PAIRING_TOKEN (at least 16 characters).")
+    port = int(env("PORT", "10000"))
+    print(f"A Part of Me ready on port {port}; Groq configured: {bool(env('GROQ_API_KEY'))}; "
+          f"Fish configured: {speech_configured()}", flush=True)
+    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()

@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: a-part-of-me-private
+    runtime: docker
+    plan: free
+    healthCheckPath: /
+    envVars:
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        value: openai/gpt-oss-120b
+      - key: FISH_API_KEY
+        sync: false
+      - key: FISH_VOICE_ID
+        sync: false
+      - key: PAIRING_TOKEN
+        generateValue: true
+      - key: MAX_PER_MINUTE
+        value: "8"
+      - key: MAX_PER_DAY
+        value: "100"
+      - key: FISH_TIMEOUT
+        value: "45"
