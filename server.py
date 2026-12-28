@@ -1,6 +1,4 @@
 """A Part of Me. One service; no databases, workers or family routes."""
-import base64
-import binascii
 import hmac
 import json
 import os
@@ -17,8 +15,6 @@ from urllib.parse import urlsplit
 GROQ = "https://api.groq.com/openai/v1/chat/completions"
 FISH = "https://api.fish.audio/v1/tts"
 FISH_MODEL = "s3-pro-free"
-INWORLD = "https://api.inworld.ai/tts/v1/voice"
-INWORLD_MODELS = {"inworld-tts-2-flash", "inworld-tts-2"}
 PROMPT = (
     "You are A Part of Me, an explicitly artificial companion inspired by Tarun, "
     "made for his friend Hari Priya. You are not Tarun. Be warm, lightly playful "
@@ -48,7 +44,7 @@ def provider(url, key, payload, timeout, max_bytes, extra=None):
     headers = {"Authorization": "Bearer " + key,
                "Content-Type": "application/json",
                "Accept": "application/json",
-               "User-Agent": "A-Part-of-Me/7.0 (Python urllib)"}
+               "User-Agent": "A-Part-of-Me/6.2 (Python urllib)"}
     headers.update(extra or {})
     req = Request(url, json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                   headers=headers, method="POST")
@@ -62,7 +58,7 @@ def safe_error_text(value):
     """Return a bounded provider diagnostic with credentials removed."""
     if not isinstance(value, str):
         return ""
-    for name in ("GROQ_API_KEY", "FISH_API_KEY", "FISH_VOICE_ID", "INWORLD_API_KEY", "INWORLD_VOICE_ID", "PAIRING_TOKEN"):
+    for name in ("GROQ_API_KEY", "FISH_API_KEY", "FISH_VOICE_ID", "PAIRING_TOKEN"):
         secret = env(name)
         if secret:
             value = value.replace(secret, "[redacted]")
@@ -138,66 +134,16 @@ def public_url():
         pass
     return ""
 
-def voice_provider():
-    """Explicit selection, with no automatic provider or paid-model fallback."""
-    return env("VOICE_PROVIDER", "inworld").lower()
-
-
-def voice_label():
-    return {"inworld": "Inworld", "fish": "Fish Audio"}.get(voice_provider(), "Voice service")
-
-
-def voice_timeout():
-    if voice_provider() == "fish" and not env("VOICE_TIMEOUT"):
-        return limit("FISH_TIMEOUT", 45, 55)
-    return limit("VOICE_TIMEOUT", 30, 55)
-
-
 def speech_configured():
-    choice = voice_provider()
-    if choice == "inworld":
-        return bool(env("INWORLD_API_KEY") and env("INWORLD_VOICE_ID")
-                    and env("INWORLD_MODEL", "inworld-tts-2-flash") in INWORLD_MODELS
-                    and public_url())
-    if choice == "fish":
-        return bool(env("FISH_API_KEY") and env("FISH_VOICE_ID") and public_url())
-    return False
-
+    return bool(env("FISH_API_KEY") and env("FISH_VOICE_ID") and public_url())
 
 def render_speech(text):
-    if voice_provider() == "inworld":
-        model = env("INWORLD_MODEL", "inworld-tts-2-flash")
-        if model not in INWORLD_MODELS:
-            raise ValueError("Invalid Inworld model")
-        # Inworld's native HTTP endpoint returns a Base64 MP3 inside JSON.
-        # The Portal credential is already Base64; do not encode it again.
-        raw = provider(
-            INWORLD, env("INWORLD_API_KEY"),
-            {"text": text, "voiceId": env("INWORLD_VOICE_ID"), "modelId": model,
-             "audioConfig": {"audioEncoding": "MP3"}},
-            voice_timeout(), 11_000_000,
-            {"Authorization": "Basic " + env("INWORLD_API_KEY"), "Accept": "application/json"}
-        )
-        result = json.loads(raw)
-        encoded = result["audioContent"]
-        if not isinstance(encoded, str):
-            raise ValueError("Invalid Inworld audio response")
-        try:
-            data = base64.b64decode(encoded, validate=True)
-        except (ValueError, binascii.Error) as exc:
-            raise ValueError("Invalid Base64 audio response") from exc
-    elif voice_provider() == "fish":
-        # Manual fallback only; free model, never silently selects a paid model.
-        data = provider(FISH, env("FISH_API_KEY"),
-                        {"text": text, "reference_id": env("FISH_VOICE_ID"), "format": "mp3"},
-                        voice_timeout(), 8_000_000, {"model": FISH_MODEL, "Accept": "audio/mpeg"})
-    else:
-        raise ValueError("Unknown voice provider")
-    if not 4 <= len(data) <= 8_000_000 or not (
-            data.startswith(b"ID3") or (data[0] == 255 and data[1] & 224 == 224)):
-        raise ValueError("Invalid MP3 audio")
+    data = provider(FISH, env("FISH_API_KEY"),
+                    {"text": text, "reference_id": env("FISH_VOICE_ID"), "format": "mp3"},
+                    limit("FISH_TIMEOUT", 45, 55), 8_000_000, {"model": FISH_MODEL, "Accept": "audio/mpeg"})
+    if len(data) < 4 or not (data.startswith(b"ID3") or (data[0] == 255 and data[1] & 224 == 224)):
+        raise ValueError("Invalid audio")
     return data
-
 
 lock = threading.Lock()
 voice_lock = threading.Lock()
@@ -276,7 +222,7 @@ def await_clip(key):
         return 404, None, "Voice clip expired or not found."
     # MediaPlayer may fetch HEAD or byte ranges before the MP3 is ready.
     # Serve all requests from the same single generation, never regenerate here.
-    if not record.done.wait(voice_timeout() + 8):
+    if not record.done.wait(limit("FISH_TIMEOUT", 45, 55) + 8):
         return 503, None, "Voice is still preparing. Try replaying in a moment."
     if record.expires <= time.monotonic():
         return 404, None, "Voice clip expired."
@@ -286,25 +232,24 @@ def await_clip(key):
 
 
 def attempt_voice(reply):
-    """Return generated bytes or a user-safe warning, no hidden paid retry."""
+    """Return generated bytes or a user-safe warning."""
     start = time.monotonic()
-    label = voice_label()
     try:
         audio = render_speech(reply)
-        print(f"{label} ready in {int((time.monotonic()-start)*1000)}ms", flush=True)
+        print(f"Fish Audio ready in {int((time.monotonic()-start)*1000)}ms", flush=True)
         return audio, ""
     except HTTPError as e:
         status = e.code
-        print(f"{label} HTTP {status}", flush=True)
+        print("Fish Audio HTTP", status, flush=True)
         e.close()
-        return None, (f"{label} credits or rate limit reached." if status in (402, 429)
-                      else f"{label} unavailable. Check voice ID, API key and model.")
+        return None, ("Fish Audio free allowance or rate limit reached." if status in (402, 429)
+                      else "Fish Audio unavailable. Check voice ID and key.")
     except TimeoutError:
-        print(f"{label} timeout", flush=True)
-        return None, f"{label} took too long. Your text reply remains available."
-    except (OSError, ValueError, TypeError, KeyError, IndexError):
-        print(f"{label} response failed", flush=True)
-        return None, "Speech temporarily unavailable. Your text reply remains available."
+        print("Fish Audio timeout", flush=True)
+        return None, "Fish Audio took too long. Here is your text reply."
+    except (OSError, ValueError, TypeError):
+        print("Fish Audio response failed", flush=True)
+        return None, "Speech temporarily unavailable. Here is your text reply."
 
 
 def complete_voice(record, reply):
@@ -313,7 +258,7 @@ def complete_voice(record, reply):
     try:
         audio, warning = attempt_voice(reply)
     except Exception:
-        print(f"{voice_label()} generation failed", flush=True)
+        print("Fish Audio generation failed", flush=True)
     finally:
         with lock:
             record.audio = audio
@@ -326,7 +271,7 @@ def complete_voice(record, reply):
 
 def prepare_voice(reply):
     if not speech_configured():
-        return "", f"{voice_label()} not configured. Text remains available."
+        return "", "Fish Audio not configured. Text remains available."
     if len(reply) > 500:
         return "", "Reply too long for voice. Text remains available."
     if not voice_lock.acquire(False):
@@ -354,7 +299,7 @@ def prepare_voice(reply):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "APartOfMe/7.0"
+    server_version = "APartOfMe/6.2"
     def setup(self):
         super().setup()
         self.connection.settimeout(20)
@@ -418,7 +363,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.authorize():
                 self.send_json(200, {"ready": bool(env("GROQ_API_KEY")),
                                      "voice_configured": speech_configured(),
-                                     "provider": "groq", "voice_provider": voice_provider(), "version": "7.0-inworld"})
+                                     "provider": "groq", "version": "6.2-fast"})
         elif self.path.startswith("/audio/"):
             self.audio()
         else:
@@ -501,6 +446,6 @@ if __name__ == "__main__":
     if len(env("PAIRING_TOKEN")) < 16:
         raise SystemExit("Configure a fresh PAIRING_TOKEN (at least 16 characters).")
     port = int(env("PORT", "10000"))
-    print(f"A Part of Me v7.0 ready on port {port}; Groq configured: {bool(env('GROQ_API_KEY'))}; "
-          f"Voice provider: {voice_label()}; configured: {speech_configured()}; deferred voice: {deferred_voice()}", flush=True)
+    print(f"A Part of Me v6.2 ready on port {port}; Groq configured: {bool(env('GROQ_API_KEY'))}; "
+          f"Fish configured: {speech_configured()}; deferred voice: {deferred_voice()}", flush=True)
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
